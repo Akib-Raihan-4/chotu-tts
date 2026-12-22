@@ -54,15 +54,17 @@ class MelSpectrogramLoss(nn.Module):
         self.register_buffer("fb", mel_filterbank(sample_rate, n_fft, n_mels, fmin, fmax))
 
     def _mel(self, wav: torch.Tensor) -> torch.Tensor:
-        spec = torch.stft(
-            wav,
-            self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.n_fft,
-            window=self.window,
-            return_complex=True,
-        ).abs()
-        return (self.fb @ spec).clamp(min=1e-5)
+        with torch.amp.autocast(device_type=wav.device.type, enabled=False):
+            w = wav.float()
+            spec = torch.stft(
+                w,
+                self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.n_fft,
+                window=self.window.float(),
+                return_complex=True,
+            ).abs()
+            return (self.fb.float() @ spec).clamp(min=1e-5)
 
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None
@@ -90,22 +92,24 @@ class MultiScaleSTFTLoss(nn.Module):
 
     def _stft_mag(self, wav: torch.Tensor, n_fft: int) -> torch.Tensor:
         hop = max(1, int(n_fft * self.hop_ratio))
-        spec = torch.stft(
-            wav,
-            n_fft,
-            hop_length=hop,
-            win_length=n_fft,
-            window=getattr(self, f"window_{n_fft}"),
-            return_complex=True,
-        )
-        return spec.abs().clamp(min=self.eps)
+        with torch.amp.autocast(device_type=wav.device.type, enabled=False):
+            w = wav.float()
+            spec = torch.stft(
+                w,
+                n_fft,
+                hop_length=hop,
+                win_length=n_fft,
+                window=getattr(self, f"window_{n_fft}").float(),
+                return_complex=True,
+            )
+            return spec.abs().clamp(min=self.eps)
 
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None
     ) -> torch.Tensor:
         if mask is not None:
             pred, target = pred * mask, target * mask
-        loss = pred.new_zeros(())
+        loss = pred.new_zeros((), dtype=torch.float32)
         for n_fft in self.fft_sizes:
             p = self._stft_mag(pred, n_fft)
             t = self._stft_mag(target, n_fft)

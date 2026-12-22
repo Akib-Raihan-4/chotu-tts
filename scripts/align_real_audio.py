@@ -37,11 +37,29 @@ def load_model(checkpoint: str, device: torch.device):
     return model, charset, cfg
 
 
+def _align_side_channel(raw, base_len: int, kept_indices: list[int]) -> list[int] | None:
+    if raw is None:
+        return None
+    vals = [int(v) for v in raw]
+    n_out = len(kept_indices)
+    if len(vals) == base_len:
+        return [vals[i] for i in kept_indices]
+    if len(vals) == n_out:
+        return vals
+    if len(vals) > n_out:
+        return vals[:n_out]
+    return vals + [0] * (n_out - len(vals))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--labels", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--vocab-json",
+        default=str(Path(__file__).resolve().parents[1] / "data" / "vocab_v04.json"),
+    )
     ap.add_argument("--sample-rate", type=int, default=16000)
     ap.add_argument("--min-confidence", type=float, default=0.5)
     ap.add_argument("--min-target-confidence", type=float, default=0.0)
@@ -56,6 +74,7 @@ def main() -> None:
     device = torch.device(args.device)
     model, charset, cfg = load_model(args.checkpoint, device)
     char_to_id = {c: i + 1 for i, c in enumerate(charset)}
+    vocab = json.loads(Path(args.vocab_json).read_text(encoding="utf-8"))
     mel = LogMel(sample_rate=args.sample_rate, n_mels=cfg["n_mels"]).to(device)
 
     rows = [
@@ -69,7 +88,9 @@ def main() -> None:
     accepted = 0
     with torch.inference_mode():
         for row in rows:
-            target_chars = [c for c in row.get("base_ipa", "") if c in char_to_id]
+            base_ipa = row.get("base_ipa") or ""
+            kept_indices = [i for i, c in enumerate(base_ipa) if c in char_to_id and c in vocab]
+            target_chars = [base_ipa[i] for i in kept_indices]
             wav_path = row.get("wav")
             if not target_chars or not wav_path or not Path(wav_path).exists():
                 continue
@@ -79,6 +100,7 @@ def main() -> None:
             logits, out_len = model(feats, lengths)
             log_probs = logits[0, : int(out_len[0])].log_softmax(-1).cpu()
             target_ids = [char_to_id[c] for c in target_chars]
+            vocab_ids = [int(vocab[c]) for c in target_chars]
             targets = torch.tensor(target_ids, dtype=torch.long)
 
             if log_probs.shape[0] < min_ctc_length(target_ids):
@@ -124,9 +146,24 @@ def main() -> None:
                 "lang": row.get("lang"),
                 "wav": wav_path,
                 "phonemes": target_chars,
+                "ids": vocab_ids,
                 "accept": ok,
                 "reasons": reasons,
             }
+            raw_stress = row.get("stress_ids")
+            if raw_stress is None:
+                raw_stress = row.get("stress")
+            stress = _align_side_channel(raw_stress, len(base_ipa), kept_indices)
+            if stress is not None:
+                entry["stress"] = stress
+            raw_tone = row.get("tone_ids")
+            if raw_tone is None:
+                raw_tone = row.get("tone")
+            tone = _align_side_channel(raw_tone, len(base_ipa), kept_indices)
+            if tone is not None:
+                entry["tone"] = tone
+            if row.get("spk_id") is not None:
+                entry["spk_id"] = int(row["spk_id"])
             if res is not None:
                 entry.update(
                     {

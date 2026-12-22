@@ -34,6 +34,114 @@ _WORKER_FEATS_DIR: Path | None = None
 _WORKER_COMPRESS: bool = False
 
 
+class _RunningStats:
+    """Numerically stable streaming Welford/Chan accumulator in float64."""
+
+    def __init__(self) -> None:
+        self.count: int = 0
+        self.mean: float = 0.0
+        self.m2: float = 0.0
+
+    def update(self, arr: np.ndarray) -> None:
+        n, mean_b, m2_b = _array_stats(arr)
+        self.merge(n, mean_b, m2_b)
+
+    def merge(self, count_b: int, mean_b: float, m2_b: float) -> None:
+        if count_b == 0:
+            return
+        if self.count == 0:
+            self.count = count_b
+            self.mean = mean_b
+            self.m2 = m2_b
+            return
+        total = self.count + count_b
+        delta = mean_b - self.mean
+        self.mean += delta * (count_b / total)
+        self.m2 += m2_b + (delta * delta) * (self.count * count_b / total)
+        self.count = total
+
+    def finalize(self, min_std: float = 1e-4) -> tuple[float, float]:
+        if self.count == 0:
+            raise ValueError("Cannot finalize energy stats with zero samples.")
+        var = max(self.m2 / self.count, 0.0)
+        return float(self.mean), float(max(np.sqrt(var), min_std))
+
+
+def _array_stats(arr: np.ndarray) -> tuple[int, float, float]:
+    """Return (count, mean, M2) in float64 for Chan's parallel Welford merge."""
+    x = np.asarray(arr, dtype=np.float64).ravel()
+    n = int(x.size)
+    if n == 0:
+        return (0, 0.0, 0.0)
+    mean = float(x.mean())
+    m2 = float(np.sum((x - mean) ** 2))
+    return (n, mean, m2)
+
+
+def _is_v04_row(row: dict) -> bool:
+    return row.get("ids") is not None and row.get("durs_frames") is not None
+
+
+def _reconcile_durs_frames(durs_frames: list[int] | np.ndarray, t80: int) -> np.ndarray:
+    """Reconcile precomputed 80 Hz integer frame durations gently to ``t80``.
+
+    Preserves exact ``int64 [P]`` values when ``sum(durs_frames) == t80``.
+    Otherwise distributes rounding drift across the longest segments while
+    keeping all durations non-negative (and >= 1 where possible).
+    """
+    if t80 < 0:
+        raise ValueError(f"Invalid target frame count t80={t80}")
+    frames = np.asarray(durs_frames, dtype=np.int64).copy()
+    if frames.ndim != 1:
+        raise ValueError(f"durs_frames must be 1D, got shape {frames.shape}")
+    if np.any(frames < 0):
+        raise ValueError("durs_frames contains negative duration(s).")
+    if frames.size == 0:
+        if t80 == 0:
+            return frames
+        raise ValueError(f"Empty durs_frames cannot match t80={t80}")
+
+    diff = t80 - int(frames.sum())
+    if diff == 0:
+        return frames
+
+    order = np.argsort(frames)[::-1]
+    if diff > 0:
+        i = 0
+        while diff > 0:
+            frames[order[i % len(order)]] += 1
+            diff -= 1
+            i += 1
+    else:
+        # First prefer trimming segments > 1 to preserve positive durations.
+        for min_val in (1, 0):
+            i = 0
+            limit = len(order) + abs(diff)
+            while diff < 0 and i < limit:
+                idx = order[i % len(order)]
+                if frames[idx] > min_val:
+                    frames[idx] -= 1
+                    diff += 1
+                    limit = i + len(order) + abs(diff)
+                i += 1
+            if diff == 0:
+                break
+
+    if int(frames.sum()) != t80:
+        raise ValueError(f"Failed to reconcile durs_frames sum {int(frames.sum())} to t80={t80}")
+    return frames
+
+
+def _optional_int64_array(row: dict, key: str, length: int) -> np.ndarray:
+    val = row.get(key)
+    if val is None:
+        return np.zeros(length, dtype=np.int64)
+    arr = np.asarray(val, dtype=np.int64)
+    if arr.ndim != 1 or arr.shape[0] != length:
+        raise ValueError(f"{key} must have shape ({length},), got {arr.shape}")
+    return arr
+
+
 def _read_wav(path: str | Path) -> np.ndarray:
     import soundfile as sf
 
@@ -105,15 +213,19 @@ def _worker_init(vocab_path: str, feats_dir: str, compress: bool) -> None:
     _WORKER_COMPRESS = compress
 
 
-def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tuple[int, dict, np.ndarray | None]:
-    """Extract one clip. Returns (index, output_record, raw_log_energy_or_None)."""
+def _extract_one(
+    task: tuple[int, dict, bool, float | None, float | None],
+) -> tuple[int, dict, tuple[int, float, float] | None]:
+    """Extract one clip. Returns (index, output_record, energy_stats_or_None)."""
     idx, row, resume, e_mean, e_std = task
-    from chotu_tts.cli.textnorm import text_to_phoneme_ids
 
-    assert _WORKER_VOCAB is not None and _WORKER_FEATS_DIR is not None
+    assert _WORKER_FEATS_DIR is not None
     clip_id = row.get("id", "clip")
     voice = row.get("voice") or "af_bella"
-    spk_id = VOICES.index(voice) if voice in VOICES else 0
+    if row.get("spk_id") is not None:
+        spk_id = int(row["spk_id"])
+    else:
+        spk_id = VOICES.index(voice) if voice in VOICES else 0
     final_path = _WORKER_FEATS_DIR / f"{clip_id}.npz"
     raw_path = _WORKER_FEATS_DIR / f"{clip_id}.raw.npz"
 
@@ -136,12 +248,33 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
         rec["feat_path"] = str(final_path)
         rec["spk_id"] = spk_id
         rec["n_frames"] = t80
-        return idx, rec, le
+        return idx, rec, _array_stats(le)
 
-    ids = np.asarray(text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
-    wav = _read_wav(row["audio_path"])
+    audio_path = row.get("audio_path") or row.get("wav")
+    if not audio_path:
+        raise ValueError(f"{clip_id}: missing audio_path/wav")
+    wav = _read_wav(audio_path)
     t80 = n_frames_80hz(len(wav))
-    durs = _durations_to_frames(row, t80, len(ids))
+
+    extra_arrays: dict[str, np.ndarray] = {}
+    if _is_v04_row(row):
+        ids = np.asarray(row["ids"], dtype=np.int64)
+        if ids.ndim != 1:
+            raise ValueError(f"{clip_id}: ids must be 1D, got shape {ids.shape}")
+        durs = _reconcile_durs_frames(row["durs_frames"], t80)
+        if ids.shape[0] != durs.shape[0]:
+            raise ValueError(
+                f"{clip_id}: ids len {ids.shape[0]} != durs_frames len {durs.shape[0]}"
+            )
+        extra_arrays["stress"] = _optional_int64_array(row, "stress", len(ids))
+        extra_arrays["tone"] = _optional_int64_array(row, "tone", len(ids))
+    else:
+        from chotu_tts.cli.textnorm import text_to_phoneme_ids
+
+        assert _WORKER_VOCAB is not None
+        ids = np.asarray(text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
+        durs = _durations_to_frames(row, t80, len(ids))
+
     if int(durs.sum()) != t80:
         raise ValueError(f"{clip_id}: durations sum {int(durs.sum())} != frames {t80}")
 
@@ -163,6 +296,8 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
     rec["feat_path"] = str(final_path)
     rec["spk_id"] = spk_id
     rec["n_frames"] = t80
+    if row.get("lang") is not None:
+        rec["lang"] = row["lang"]
 
     if e_mean is not None and e_std is not None:
         energy = ((le - e_mean) / e_std).astype(np.float32)
@@ -177,9 +312,11 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
             log_f0=feats["log_f0"],
             voicing=feats["voicing"],
             energy=energy,
+            **extra_arrays,
         )
         return idx, rec, None
 
+    le_f32 = le.astype(np.float32)
     _save_npz(
         raw_path,
         False,
@@ -190,9 +327,10 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
         bap=feats["bap"],
         log_f0=feats["log_f0"],
         voicing=feats["voicing"],
-        energy=le.astype(np.float32),
+        energy=le_f32,
+        **extra_arrays,
     )
-    return idx, rec, le.astype(np.float32)
+    return idx, rec, _array_stats(le_f32)
 
 
 def _finalize_one(task: tuple[str, float, float]) -> None:
@@ -238,8 +376,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resume", action="store_true", help="Skip clips that already have extracted .npz files")
     args = ap.parse_args(argv)
 
-    from chotu_tts.cli.hub import get_vocab_path
-
     manifest = Path(args.manifest)
     out_dir = Path(args.out_dir)
     feats_dir = out_dir / "feats"
@@ -258,13 +394,15 @@ def main(argv: list[str] | None = None) -> int:
     valid_rows: list[dict] = []
     skipped = 0
     for row in rows:
-        audio_path = row.get("audio_path")
+        audio_path = row.get("audio_path") or row.get("wav")
         if not audio_path:
             skipped += 1
             continue
         p = Path(audio_path)
-        if not p.is_absolute():
-            row["audio_path"] = str(manifest_dir / p)
+        resolved_audio = str(p if p.is_absolute() else manifest_dir / p)
+        row["audio_path"] = resolved_audio
+        if row.get("wav") and not Path(row["wav"]).is_absolute():
+            row["wav"] = resolved_audio
         valid_rows.append(row)
 
     if not valid_rows:
@@ -282,11 +420,20 @@ def main(argv: list[str] | None = None) -> int:
             e_mean = float(en["mean"])
             e_std = float(en["std"])
 
-    vocab_path = str(Path(args.vocab) if args.vocab else get_vocab_path())
+    needs_vocab = not all(_is_v04_row(r) for r in valid_rows)
+    if args.vocab:
+        vocab_path = str(Path(args.vocab))
+    elif needs_vocab:
+        from chotu_tts.cli.hub import get_vocab_path
+
+        vocab_path = str(get_vocab_path())
+    else:
+        vocab_path = ""
     workers = max(1, int(args.workers))
     tasks = [(i, row, bool(args.resume), e_mean, e_std) for i, row in enumerate(valid_rows)]
 
-    results: list[tuple[int, dict, np.ndarray | None]] = []
+    results: list[tuple[int, dict]] = []
+    energy_stats = _RunningStats()
     out_rows: list[dict] = []
     with (
         ProcessPoolExecutor(
@@ -302,12 +449,17 @@ def main(argv: list[str] | None = None) -> int:
             if ex is None:
                 _worker_init(vocab_path, str(feats_dir), bool(args.compress))
                 for t in tasks:
-                    results.append(_extract_one(t))
+                    r_idx, r_rec, r_stats = _extract_one(t)
+                    results.append((r_idx, r_rec))
+                    if r_stats is not None:
+                        energy_stats.merge(*r_stats)
                     if pbar is not None:
                         pbar.update(1)
             else:
-                for res in ex.map(_extract_one, tasks, chunksize=8):
-                    results.append(res)
+                for r_idx, r_rec, r_stats in ex.map(_extract_one, tasks, chunksize=8):
+                    results.append((r_idx, r_rec))
+                    if r_stats is not None:
+                        energy_stats.merge(*r_stats)
                     if pbar is not None:
                         pbar.update(1)
         finally:
@@ -318,10 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         out_rows = [r[1] for r in results]
 
         if e_mean is None or e_std is None:
-            energies = [r[2] for r in results if r[2] is not None]
-            all_e = np.concatenate(energies).astype(np.float64)
-            e_mean = float(all_e.mean())
-            e_std = float(max(all_e.std(), 1e-4))
+            e_mean, e_std = energy_stats.finalize(min_std=1e-4)
 
             fin_tasks = [(rec["feat_path"], e_mean, e_std) for rec in out_rows]
             pbar2 = _make_pbar(len(fin_tasks), "normalize")
