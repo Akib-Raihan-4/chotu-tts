@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from chotu_tts.models.v04 import ChotuV04Predictor, ChotuV04Vocoder, VoiceLayout
+from chotu_tts.models.v04_ipa import ChotuV04Predictor, ChotuV04Vocoder, VoiceLayout
 
 TINY_VOC = {
     "dim": 16,
@@ -65,7 +65,7 @@ def test_voice_layout_compression():
 
 
 def test_split_prosody():
-    from chotu_tts.models.v04.prosody import split_prosody
+    from chotu_tts.models.v04_ipa.prosody import split_prosody
 
     base, stress, tone = split_prosody("həlˈoʊ wɜːld˥")
     assert base == "həloʊ wɜːld"
@@ -97,6 +97,15 @@ def test_predictor_forward_and_voice_paths():
         assert durs2.shape == (8,)
         assert lf0.shape == (1, int(durs2.sum()))
         assert mcep.shape[-1] == pred.n_mcep
+
+
+def test_predictor_duration_arch_fallback():
+    pred = ChotuV04Predictor({**TINY_PRED, "dur_arch": "mlp"}).eval()
+    ids = torch.randint(1, 180, (1, 6))
+    spk = torch.zeros(1, dtype=torch.long)
+    with torch.inference_mode():
+        _, log_dur = pred.encode_phonemes(ids, spk)
+    assert log_dur.shape == (1, 6)
 
 
 def test_vocoder_forward_and_stream_parity():
@@ -134,3 +143,44 @@ def test_vocoder_forward_and_stream_parity():
             lf0, voi, mcep, bap, lat, energy, film, *states, feat_pad[:, :, t : t + 1]
         )
         torch.testing.assert_close(streamed, full, atol=1e-5, rtol=1e-5)
+
+
+def _voc_args(t: int, latent_dim: int):
+    return (
+        torch.randn(1, t) * 0.1 + 5.0,
+        torch.rand(1, t),
+        torch.randn(1, t, 48) * 0.1,
+        torch.rand(1, t, 5),
+        torch.randn(1, t, latent_dim) * 0.1,
+        torch.randn(1, t) * 0.1,
+    )
+
+
+def test_vocoder_mask_and_zero_lookahead():
+    import pytest
+
+    torch.manual_seed(3)
+    voc = ChotuV04Vocoder({**TINY_VOC, "lookahead": 0}).eval()
+    t = 8
+    args = _voc_args(t, TINY_VOC["latent_dim"])
+    film = torch.randn(1, len(voc.blocks), 2, voc.dim) * 0.1
+    mask = torch.ones(1, t)
+    mask[:, t // 2 :] = 0.0
+
+    with torch.inference_mode():
+        out = voc(*args, film, mask=mask)
+        assert out.shape == (1, t * 300)
+        assert out[..., (t // 2) * 300 :].abs().sum() == 0
+        assert out[..., : (t // 2) * 300].abs().sum() > 0
+
+        states = voc.init_states(1)
+        next_x = torch.zeros(1, voc.in_dim, 1)
+        chunk, *_ = voc.forward_stream(*args, film, *states, next_x)
+        assert chunk.shape == (1, t * 300)
+        assert torch.isfinite(chunk).all()
+
+    with pytest.raises(ValueError):
+        ChotuV04Vocoder({**TINY_VOC, "lookahead": 5})
+    with pytest.raises(ValueError):
+        bad = ChotuV04Vocoder(TINY_VOC).eval()
+        bad(*_voc_args(t, TINY_VOC["latent_dim"]), torch.zeros(1, 3, 2, bad.dim))

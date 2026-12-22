@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from chotu_tts.models.v04.voice_layout import VoiceLayout
+from chotu_tts.models.v04_ipa.voice_layout import VoiceLayout
 
 
 def phoneme_balanced_weights(

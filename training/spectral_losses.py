@@ -64,7 +64,11 @@ class MelSpectrogramLoss(nn.Module):
         ).abs()
         return (self.fb @ spec).clamp(min=1e-5)
 
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if mask is not None:
+            pred, target = pred * mask, target * mask
         return F.l1_loss(torch.log(self._mel(pred)), torch.log(self._mel(target)))
 
 
@@ -96,7 +100,11 @@ class MultiScaleSTFTLoss(nn.Module):
         )
         return spec.abs().clamp(min=self.eps)
 
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if mask is not None:
+            pred, target = pred * mask, target * mask
         loss = pred.new_zeros(())
         for n_fft in self.fft_sizes:
             p = self._stft_mag(pred, n_fft)

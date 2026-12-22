@@ -26,6 +26,9 @@ from espeak_language_inventory import ipa_chars, parse_lang_files, parse_source 
 SPECIAL_TOKENS = ["BOS", "EOS", "PAD"]
 # Passed as separate model features in v0.4, so they are not phoneme tokens.
 PROSODY_FEATURE_CHARS = set("\u02c8\u02cc\u02e5\u02e6\u02e7\u02e8\u02e9")  # ˈ ˌ ˥ ˦ ˧ ˨ ˩
+# Extra IPA notation seen in uccharan's improved espeak-ipa output (not in
+# eSpeak's own language-reachable set).
+EXTRA_IPA_CHARS = set("ɓɦʷˀ̍̚")
 STRESS_MARKS = ["\u02c8", "\u02cc"]  # primary ˈ and secondary ˌ
 SPACE = " "
 
@@ -68,7 +71,7 @@ def main() -> None:
                 all_phonemes |= tables[code]
 
     base_chars = ipa_chars(all_phonemes, phoneme_ipa)
-    chars = base_chars | set(STRESS_MARKS) | {SPACE}
+    chars = base_chars | set(STRESS_MARKS) | {SPACE} | EXTRA_IPA_CHARS
     if not args.keep_prosody_chars:
         chars -= PROSODY_FEATURE_CHARS
 

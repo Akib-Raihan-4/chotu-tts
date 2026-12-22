@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from chotu_tts.models.v04 import VoiceLayout
+from chotu_tts.models.v04_ipa import VoiceLayout
 from training.sampling_v04 import (
     drop_voice_parts,
     phoneme_balanced_weights,

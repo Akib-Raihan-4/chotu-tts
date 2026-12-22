@@ -53,6 +53,83 @@ class SwiGLUFFN(nn.Module):
         return self.w_down(F.silu(gate) * up)
 
 
+class ConformerConvModule(nn.Module):
+    """Conformer convolution sub-block (GLU -> depthwise conv -> BN -> SiLU)."""
+
+    def __init__(self, dim: int, kernel_size: int = 15) -> None:
+        super().__init__()
+        self.pw1 = nn.Conv1d(dim, 2 * dim, kernel_size=1)
+        self.dw = nn.Conv1d(
+            dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim
+        )
+        self.bn = nn.BatchNorm1d(dim)
+        self.act = nn.SiLU()
+        self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x.transpose(1, 2)
+        h = F.glu(self.pw1(h), dim=1)
+        h = self.dw(h)
+        h = self.act(self.bn(h))
+        return self.pw2(h).transpose(1, 2)
+
+
+class ConformerBlock(nn.Module):
+    """Macaron FFN -> self-attention -> convolution -> FFN -> LayerNorm."""
+
+    def __init__(self, dim: int, heads: int, kernel_size: int = 15, ffn_mult: int = 2) -> None:
+        super().__init__()
+        assert dim % heads == 0
+        self.heads = int(heads)
+        self.head_dim = dim // heads
+        self.norm_ff1 = nn.LayerNorm(dim)
+        self.ff1 = SwiGLUFFN(dim, ffn_mult)
+        self.norm_attn = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.out_proj = nn.Linear(dim, dim)
+        self.norm_conv = nn.LayerNorm(dim)
+        self.conv = ConformerConvModule(dim, kernel_size)
+        self.norm_ff2 = nn.LayerNorm(dim)
+        self.ff2 = SwiGLUFFN(dim, ffn_mult)
+        self.norm_out = nn.LayerNorm(dim)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        x = x + 0.5 * self.ff1(self.norm_ff1(x))
+
+        h = self.norm_attn(x)
+        bsz, seq, _ = h.shape
+        q, k, v = self.qkv(h).view(bsz, seq, 3, self.heads, self.head_dim).unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        attn_mask = None if mask is None else mask.unsqueeze(1).unsqueeze(2).to(torch.bool)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        a = a.transpose(1, 2).reshape(bsz, seq, -1)
+        x = x + self.out_proj(a)
+
+        x = x + self.conv(self.norm_conv(x))
+        x = x + 0.5 * self.ff2(self.norm_ff2(x))
+        return self.norm_out(x)
+
+
+class ConformerDurationHead(nn.Module):
+    """Per-phoneme duration predictor: Conformer stack over encoder states."""
+
+    def __init__(
+        self, dim: int, heads: int = 4, layers: int = 2, kernel_size: int = 15, ffn_mult: int = 2
+    ) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [ConformerBlock(dim, heads, kernel_size, ffn_mult) for _ in range(layers)]
+        )
+        self.out = nn.Linear(dim, 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        for blk in self.blocks:
+            x = blk(x, mask=mask)
+        return self.out(x).squeeze(-1)
+
+
 class LoopedXSASWABlockV04(nn.Module):
     """Weight-tied K-loop XSA-SWA block with per-voice pinned NoPE sinks.
 
@@ -345,11 +422,24 @@ class ChotuV04Predictor(nn.Module):
             lookahead=self.enc_lookahead,
             num_sinks=self.enc_sinks,
         )
-        self.dur_head = nn.Sequential(
-            nn.Linear(self.enc_dim, 32),
-            nn.SiLU(),
-            nn.Linear(32, 1),
-        )
+        self.dur_head = None
+        self.dur_arch = str(c.get("dur_arch", "conformer"))
+        if self.dur_arch == "conformer":
+            self.dur_heads = int(c.get("dur_heads", 4))
+            self.dur_layers = int(c.get("dur_layers", 2))
+            self.dur_conv_kernel = int(c.get("dur_conv_kernel", 15))
+            self.dur_head = ConformerDurationHead(
+                self.enc_dim,
+                heads=self.dur_heads,
+                layers=self.dur_layers,
+                kernel_size=self.dur_conv_kernel,
+            )
+        else:
+            self.dur_head = nn.Sequential(
+                nn.Linear(self.enc_dim, 32),
+                nn.SiLU(),
+                nn.Linear(32, 1),
+            )
 
         self.dec_in = nn.Linear(self.enc_dim + N_POS_FEAT, self.dec_dim)
         self.decoder = LoopedXSASWABlockV04(
@@ -395,6 +485,7 @@ class ChotuV04Predictor(nn.Module):
             "n_latent": self.n_latent,
             "n_stress": self.n_stress,
             "n_tone": self.n_tone,
+            "dur_arch": self.dur_arch,
             "voice_floats": self.layout.total,
             "frame_rate_hz": 80,
         }
@@ -472,7 +563,11 @@ class ChotuV04Predictor(nn.Module):
         if p_mask is not None:
             x = x * p_mask.unsqueeze(-1)
         enc = self.encoder(x, sink_k=sk, sink_v=sv, mask=p_mask, film=film)
-        return enc, self.dur_head(enc).squeeze(-1)
+        if self.dur_arch == "conformer":
+            log_dur = self.dur_head(enc, mask=p_mask)
+        else:
+            log_dur = self.dur_head(enc).squeeze(-1)
+        return enc, log_dur
 
     @staticmethod
     def build_expansion_single(
