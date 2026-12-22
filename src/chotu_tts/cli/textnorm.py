@@ -13,13 +13,19 @@ def is_british_voice(voice: str) -> bool:
 @lru_cache(maxsize=2)
 def _get_g2p(british: bool):
     try:
-        from misaki import en  # type: ignore
+        import uccharan  # type: ignore
     except Exception as e:  # pragma: no cover
         raise RuntimeError(
             "Text-to-phoneme dependency missing. Install with `pip install chotu-tts[onnx]` "
-            "(or add misaki[en])."
+            "(or add uccharan)."
         ) from e
-    return en.G2P(trf=False, british=british)
+
+    lang = "en-gb" if british else "en-us"
+
+    def phonemize(text: str) -> str:
+        return uccharan.phonemize(text, lang, profile="kokoro")
+
+    return phonemize
 
 
 def text_to_phoneme_ids(text: str, vocab_path: str | Path, voice: str) -> list[int]:
@@ -30,7 +36,7 @@ def text_to_phoneme_ids(text: str, vocab_path: str | Path, voice: str) -> list[i
 
     vocab = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
     g2p = _get_g2p(is_british_voice(voice))
-    ipa, _ = g2p(text)
+    ipa = g2p(text)
 
     ids: list[int] = [0]  # BOS
     for ch in ipa:
