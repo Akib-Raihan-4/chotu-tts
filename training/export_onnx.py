@@ -24,7 +24,7 @@ Usage:
     uv run python training/export_onnx.py
     uv run python training/export_onnx.py --ckpt runs/v03_s3/checkpoints/v03_s3_latest.pt --out-dir runs/export/v03
 
-Requires the ``export`` extra (onnx, onnxruntime, torch, misaki[en]).
+Requires the ``export`` extra (onnx, onnxruntime, torch, uccharan).
 """
 from __future__ import annotations
 
