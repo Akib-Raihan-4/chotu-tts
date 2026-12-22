@@ -99,15 +99,6 @@ def test_predictor_forward_and_voice_paths():
         assert mcep.shape[-1] == pred.n_mcep
 
 
-def test_predictor_duration_arch_fallback():
-    pred = ChotuV04Predictor({**TINY_PRED, "dur_arch": "mlp"}).eval()
-    ids = torch.randint(1, 180, (1, 6))
-    spk = torch.zeros(1, dtype=torch.long)
-    with torch.inference_mode():
-        _, log_dur = pred.encode_phonemes(ids, spk)
-    assert log_dur.shape == (1, 6)
-
-
 def test_vocoder_forward_and_stream_parity():
     torch.manual_seed(1)
     voc = ChotuV04Vocoder(TINY_VOC).eval()
@@ -184,3 +175,69 @@ def test_vocoder_mask_and_zero_lookahead():
     with pytest.raises(ValueError):
         bad = ChotuV04Vocoder(TINY_VOC).eval()
         bad(*_voc_args(t, TINY_VOC["latent_dim"]), torch.zeros(1, 3, 2, bad.dim))
+
+
+def test_predictor_default_pad_id_and_config_roundtrip():
+    pred = ChotuV04Predictor({**TINY_PRED, "dur_hidden": 64})
+    assert pred.pad_id == 2
+    cfg = pred.config()
+    assert cfg["pad_id"] == 2
+    assert cfg["dur_hidden"] == 64
+    assert cfg["vocoder"] == TINY_VOC
+
+    pred2 = ChotuV04Predictor(cfg)
+    assert pred2.dur_hidden == 64
+    assert pred2.pad_id == 2
+    assert pred2.layout == pred.layout
+
+    pred_none_voc = ChotuV04Predictor({**TINY_PRED, "vocoder": None})
+    assert pred_none_voc.config()["vocoder"] == {}
+
+
+def test_conformer_block_respects_mask():
+    from chotu_tts.models.v04_ipa.predictor import ConformerBlock
+
+    torch.manual_seed(7)
+    x1 = torch.randn(2, 20, 16)
+    x2 = x1.clone()
+    x2[:, 10:, :] = torch.randn(2, 10, 16) * 100.0
+    mask = torch.zeros(2, 20, dtype=torch.bool)
+    mask[:, :10] = True
+
+    block = ConformerBlock(dim=16, heads=2, kernel_size=15)
+    for m in block.modules():
+        if hasattr(m, "bias") and m.bias is not None:
+            torch.nn.init.normal_(m.bias, mean=0.5, std=0.5)
+    x_short = x1[:, :10, :]
+    m_short = mask[:, :10]
+    for mode in (False, True):
+        block.train(mode)
+        out1 = block(x1, mask=mask)
+        out2 = block(x2, mask=mask)
+        out_short = block(x_short, mask=m_short)
+        torch.testing.assert_close(out1[:, :10], out2[:, :10], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(out1[:, :10], out_short, atol=1e-6, rtol=1e-6)
+        assert out1[:, 10:].abs().sum() == 0
+        assert out2[:, 10:].abs().sum() == 0
+
+
+def test_voice_layout_and_predictor_multi_sinks():
+    cfg = {**TINY_PRED, "enc_sinks": 2, "dec_sinks": 3}
+    layout = VoiceLayout.from_config(cfg, TINY_VOC)
+    expected_sink = (
+        cfg["enc_loops"] * cfg["enc_sinks"] * cfg["enc_dim"]
+        + cfg["dec_loops"] * cfg["dec_sinks"] * cfg["dec_dim"]
+    )
+    assert layout.sink_k == expected_sink
+    assert layout.sink_v == expected_sink
+
+    torch.manual_seed(9)
+    pred = ChotuV04Predictor(cfg).eval()
+    assert pred.layout.total == layout.total
+    ids = torch.randint(3, 180, (1, 6))
+    voice = torch.randn(1, pred.layout.total) * 0.1
+    with torch.inference_mode():
+        durs, lf0, voi, mcep, bap, lat, energy = pred.infer_from_voice(ids, voice)
+        assert durs.shape == (6,)
+        assert lf0.shape == (1, int(durs.sum()))
+        assert torch.isfinite(mcep).all()

@@ -66,12 +66,31 @@ class ConformerConvModule(nn.Module):
         self.act = nn.SiLU()
         self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         h = x.transpose(1, 2)
+        m = None if mask is None else mask.unsqueeze(1).to(h.dtype)
         h = F.glu(self.pw1(h), dim=1)
+        if m is not None:
+            h = h * m
         h = self.dw(h)
-        h = self.act(self.bn(h))
-        return self.pw2(h).transpose(1, 2)
+        if m is not None:
+            if self.bn.training:
+                mb = mask.to(torch.bool)
+                ht = h.transpose(1, 2)
+                valid = ht[mb]
+                h_bn = torch.zeros_like(ht)
+                if valid.shape[0] > 0:
+                    h_bn[mb] = self.bn(valid)
+                h = h_bn.transpose(1, 2)
+            else:
+                h = self.bn(h) * m
+        else:
+            h = self.bn(h)
+        h = self.act(h)
+        h = self.pw2(h)
+        if m is not None:
+            h = h * m
+        return h.transpose(1, 2)
 
 
 class ConformerBlock(nn.Module):
@@ -107,27 +126,17 @@ class ConformerBlock(nn.Module):
         a = a.transpose(1, 2).reshape(bsz, seq, -1)
         x = x + self.out_proj(a)
 
-        x = x + self.conv(self.norm_conv(x))
+        h_conv = self.norm_conv(x)
+        m = None if mask is None else mask.unsqueeze(-1).to(h_conv.dtype)
+        if m is not None:
+            h_conv = h_conv * m
+        c = self.conv(h_conv, mask=mask)
+        if m is not None:
+            c = c * m
+        x = x + c
         x = x + 0.5 * self.ff2(self.norm_ff2(x))
-        return self.norm_out(x)
-
-
-class ConformerDurationHead(nn.Module):
-    """Per-phoneme duration predictor: Conformer stack over encoder states."""
-
-    def __init__(
-        self, dim: int, heads: int = 4, layers: int = 2, kernel_size: int = 15, ffn_mult: int = 2
-    ) -> None:
-        super().__init__()
-        self.blocks = nn.ModuleList(
-            [ConformerBlock(dim, heads, kernel_size, ffn_mult) for _ in range(layers)]
-        )
-        self.out = nn.Linear(dim, 1)
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        for blk in self.blocks:
-            x = blk(x, mask=mask)
-        return self.out(x).squeeze(-1)
+        x = self.norm_out(x)
+        return x if m is None else x * m
 
 
 class LoopedXSASWABlockV04(nn.Module):
@@ -387,7 +396,7 @@ class ChotuV04Predictor(nn.Module):
         super().__init__()
         c = cfg or {}
         self.vocab_size = int(c.get("vocab_size", 192))
-        self.pad_id = int(c.get("pad_id", self.vocab_size - 1))
+        self.pad_id = int(c.get("pad_id", 2))
         self.num_speakers = int(c.get("num_speakers", 8))
         self.enc_dim = int(c.get("enc_dim", 96))
         self.enc_heads = int(c.get("enc_heads", 4))
@@ -406,7 +415,7 @@ class ChotuV04Predictor(nn.Module):
         self.n_latent = int(c.get("n_latent", 32))
         self.n_stress = int(c.get("n_stress", 8))
         self.n_tone = int(c.get("n_tone", 6))
-        self.vocoder_cfg = dict(c.get("vocoder", {}))
+        self.vocoder_cfg = dict(c.get("vocoder") or {})
         self.layout = VoiceLayout.from_config(c, self.vocoder_cfg)
 
         self.emb = nn.Embedding(self.vocab_size, self.enc_dim)
@@ -422,24 +431,15 @@ class ChotuV04Predictor(nn.Module):
             lookahead=self.enc_lookahead,
             num_sinks=self.enc_sinks,
         )
-        self.dur_head = None
-        self.dur_arch = str(c.get("dur_arch", "conformer"))
-        if self.dur_arch == "conformer":
-            self.dur_heads = int(c.get("dur_heads", 4))
-            self.dur_layers = int(c.get("dur_layers", 2))
-            self.dur_conv_kernel = int(c.get("dur_conv_kernel", 15))
-            self.dur_head = ConformerDurationHead(
-                self.enc_dim,
-                heads=self.dur_heads,
-                layers=self.dur_layers,
-                kernel_size=self.dur_conv_kernel,
-            )
-        else:
-            self.dur_head = nn.Sequential(
-                nn.Linear(self.enc_dim, 32),
-                nn.SiLU(),
-                nn.Linear(32, 1),
-            )
+        self.dur_hidden = int(c.get("dur_hidden", 128))
+        self.dur_head = nn.Sequential(
+            nn.Linear(self.enc_dim, self.dur_hidden),
+            nn.SiLU(),
+            nn.LayerNorm(self.dur_hidden),
+            nn.Linear(self.dur_hidden, self.dur_hidden // 2),
+            nn.SiLU(),
+            nn.Linear(self.dur_hidden // 2, 1),
+        )
 
         self.dec_in = nn.Linear(self.enc_dim + N_POS_FEAT, self.dec_dim)
         self.decoder = LoopedXSASWABlockV04(
@@ -480,12 +480,13 @@ class ChotuV04Predictor(nn.Module):
             "dec_sinks": self.dec_sinks,
             "dec_window": self.dec_window,
             "dec_lookahead": self.dec_lookahead,
+            "dur_hidden": self.dur_hidden,
             "n_mcep": self.n_mcep,
             "n_bap": self.n_bap,
             "n_latent": self.n_latent,
             "n_stress": self.n_stress,
             "n_tone": self.n_tone,
-            "dur_arch": self.dur_arch,
+            "vocoder": dict(self.vocoder_cfg),
             "voice_floats": self.layout.total,
             "frame_rate_hz": 80,
         }
@@ -502,13 +503,14 @@ class ChotuV04Predictor(nn.Module):
 
     def _enc_sinks(self, parts: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = parts["sink_k"].shape[0]
-        sk = parts["sink_k"][..., : self.enc_loops * self.enc_dim].reshape(bsz, *self._enc_sink_shape)
-        sv = parts["sink_v"][..., : self.enc_loops * self.enc_dim].reshape(bsz, *self._enc_sink_shape)
+        n = self.enc_loops * self.enc_sinks * self.enc_dim
+        sk = parts["sink_k"][..., :n].reshape(bsz, *self._enc_sink_shape)
+        sv = parts["sink_v"][..., :n].reshape(bsz, *self._enc_sink_shape)
         return sk, sv
 
     def _dec_sinks(self, parts: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = parts["sink_k"].shape[0]
-        off = self.enc_loops * self.enc_dim
+        off = self.enc_loops * self.enc_sinks * self.enc_dim
         sk = parts["sink_k"][..., off:].reshape(bsz, *self._dec_sink_shape)
         sv = parts["sink_v"][..., off:].reshape(bsz, *self._dec_sink_shape)
         return sk, sv
@@ -546,12 +548,13 @@ class ChotuV04Predictor(nn.Module):
         tone: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = ids.shape[0]
+        enc_sink_n = self.enc_loops * self.enc_sinks * self.enc_dim
         if enc_sink_k is None:
-            enc_sink_k = torch.zeros(bsz, self.enc_loops * self.enc_dim, device=ids.device, dtype=enc_spk.dtype)
+            enc_sink_k = torch.zeros(bsz, enc_sink_n, device=ids.device, dtype=enc_spk.dtype)
         if enc_sink_v is None:
-            enc_sink_v = torch.zeros(bsz, self.enc_loops * self.enc_dim, device=ids.device, dtype=enc_spk.dtype)
-        sk = enc_sink_k[..., : self.enc_loops * self.enc_dim].reshape(bsz, *self._enc_sink_shape)
-        sv = enc_sink_v[..., : self.enc_loops * self.enc_dim].reshape(bsz, *self._enc_sink_shape)
+            enc_sink_v = torch.zeros(bsz, enc_sink_n, device=ids.device, dtype=enc_spk.dtype)
+        sk = enc_sink_k[..., :enc_sink_n].reshape(bsz, *self._enc_sink_shape)
+        sv = enc_sink_v[..., :enc_sink_n].reshape(bsz, *self._enc_sink_shape)
         film = None
         if enc_film is not None:
             film = enc_film.view(bsz, self.enc_loops, 2, self.enc_dim)
@@ -563,10 +566,7 @@ class ChotuV04Predictor(nn.Module):
         if p_mask is not None:
             x = x * p_mask.unsqueeze(-1)
         enc = self.encoder(x, sink_k=sk, sink_v=sv, mask=p_mask, film=film)
-        if self.dur_arch == "conformer":
-            log_dur = self.dur_head(enc, mask=p_mask)
-        else:
-            log_dur = self.dur_head(enc).squeeze(-1)
+        log_dur = self.dur_head(enc).squeeze(-1)
         return enc, log_dur
 
     @staticmethod

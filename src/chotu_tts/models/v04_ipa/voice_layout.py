@@ -50,11 +50,13 @@ class VoiceLayout:
         dec_dim = int(p.get("dec_dim", 160))
         enc_loops = int(p.get("enc_loops", 4))
         dec_loops = int(p.get("dec_loops", 4))
+        enc_sinks = int(p.get("enc_sinks", 1))
+        dec_sinks = int(p.get("dec_sinks", 1))
         voc_dim = int(v.get("dim", 120))
         voc_blocks = int(v.get("blocks", 4))
 
-        # heads * head_dim == dim, so the sink K/V size is loops * dim.
-        sink = enc_loops * enc_dim + dec_loops * dec_dim
+        # heads * head_dim == dim, so the sink K/V size is loops * sinks * dim.
+        sink = enc_loops * enc_sinks * enc_dim + dec_loops * dec_sinks * dec_dim
         return cls(
             enc_spk=enc_dim,
             enc_film=enc_loops * 2 * enc_dim,
